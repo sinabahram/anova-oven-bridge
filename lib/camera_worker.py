@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """One-session receive-only WHEP worker using anonymous standard streams."""
 
 from __future__ import annotations

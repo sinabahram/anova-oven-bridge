@@ -81,6 +81,25 @@ There are no packages to install. The bridge uses only what ships with Node.js.
 
 The bridge finds the oven on your account by itself. If the account has more than one Precision Oven 2.0, it uses the first one the cloud lists.
 
+### Updating
+
+```sh
+git pull
+```
+
+Then restart the bridge. Settings and the sign-in are kept outside the repository, so an update does not touch them.
+
+### Keeping settings somewhere else
+
+Every path has a default under your home directory and a setting that overrides it. Set these in the environment of the bridge and of the command line tool, not in the settings file:
+
+- `ANOVA_OVEN_ENV_FILE`: the settings file, in place of `~/.config/anova-oven-bridge/anova.env`.
+- `ANOVA_BRIDGE_STATE_DIR`: the folder for `status.json`, in place of `~/.local/share/anova-oven-bridge`. The bridge writes it and the command line tool reads it, so give both the same value.
+- `ANOVA_APP_REFRESH_TOKEN_FILE`: where the bridge reads the sign-in credential. The sign-in command always writes to the default place; move the file afterwards if you keep it elsewhere.
+- `ANOVA_HISTORY_ENV_FILE`: a different file to read `HASS_URL` and `HASS_TOKEN` from, used only by `anova-oven-control history`.
+
+A value that is already in the environment wins over the settings file, so a service manager can supply any setting itself.
+
 ## Using it
 
 Each command prints one line of JSON. The exit code is 0 when the oven confirmed it and non-zero otherwise.
@@ -186,7 +205,7 @@ python3 -m pip install pytest
 python3 -m pytest tests -q
 ```
 
-The tests drive the real Node.js code against synthetic oven reports. They never contact Anova or an oven.
+The tests need Node.js on the PATH. They drive the real Node.js code against synthetic oven reports. They never contact Anova or an oven, and they run with a temporary home directory, so they cannot touch your settings or a running bridge.
 
 ## Related work
 
