@@ -38,6 +38,10 @@ const USAGE = [
   '  (the running cook ends its current stage that long from now, or that long after preheat if its',
   '  timer has not started yet; works on a cook started without a timer; --when-done off makes the',
   '  oven switch itself off at the end, hold keeps it at temperature)',
+  'anova-oven-control add-time --minutes <n> | --timer <5m|90s> [--when-done <off|hold>]',
+  '  ("five more minutes": adds to the time left on the running cook, whether the timer is counting',
+  '  or still waiting for preheat; with no timer, or one that has finished, it starts one of that',
+  '  length; the answer is reported as a set-timer operation)',
   'anova-oven-control light <on|off>  (door lamp; dependable while a cook is running; an idle oven',
   '  may act late or not at all, and switches the lamp off by itself after about a minute)',
   'anova-oven-control result --client-operation-id <lowercase-uuid>  (read-only receipt)',
@@ -784,7 +788,7 @@ async function main(argv) {
     }
     try { return await submit('/v1/oven/cook/adjust', 'adjust', body); } catch { return fail('bridge_unavailable'); }
   }
-  if (operation === 'set-timer') {
+  if (operation === 'set-timer' || operation === 'add-time') {
     let seconds;
     let end;
     try {
@@ -802,7 +806,8 @@ async function main(argv) {
       return fail(error && error.message ? error.message : 'invalid_arguments');
     }
     try {
-      return await submit('/v1/oven/timer', 'set-timer', { seconds, ...(end ? { when_done: end } : {}) });
+      const field = operation === 'add-time' ? 'add_seconds' : 'seconds';
+      return await submit('/v1/oven/timer', 'set-timer', { [field]: seconds, ...(end ? { when_done: end } : {}) });
     } catch { return fail('bridge_unavailable'); }
   }
   if (operation === 'light' || operation === 'lamp') {

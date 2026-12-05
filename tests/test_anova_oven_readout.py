@@ -310,6 +310,63 @@ def test_a_completed_countdown_is_never_taken_for_a_timer_change() -> None:
     assert result["record"]["diagnostics"]["mismatch_paths"] == ["nodes.timer.initial"]
 
 
+@pytest.mark.parametrize(
+    ("stage_mode", "timer"),
+    [
+        # Counting, 21 s gone: the time left goes from 279 s to 399 s.
+        (
+            "running",
+            {"mode": "running", "initial": 300, "startedAtTimestamp": "2026-12-05T15:00:20.000Z"},
+        ),
+        ("entering", {"mode": "idle", "initial": 300}),  # still waiting for preheat
+    ],
+)
+def test_added_time_lengthens_the_timer_the_stage_already_has(
+    stage_mode: str, timer: dict[str, Any]
+) -> None:
+    # The oven counts from where the countdown started, so a longer length is more time left.
+    result = timer_scenario(
+        running_cook([timed_stage(300)], stage_mode),
+        timer,
+        [120, None, True],
+        after={"timer": {**timer, "initial": 420}},
+    )
+    assert result["command"] == UPDATE
+    assert result["stages"] == [timed_stage(420)]
+    assert outcome(result) == CONFIRMED
+
+
+def test_added_time_never_passes_the_longest_timer_the_oven_takes() -> None:
+    counting = {"mode": "running", "initial": 359900}
+    result = timer_scenario(
+        running_cook([timed_stage(359900)]),
+        counting,
+        [600, None, True],
+        after={"timer": {**counting, "initial": 359940}},
+    )
+    assert result["stages"] == [timed_stage(359940)]
+    assert outcome(result) == CONFIRMED
+
+
+def test_added_time_with_nothing_to_lengthen_is_a_timer_of_that_length() -> None:
+    # After the countdown finished: a copy of the stage, as for a new length.
+    done = running_cook([timed_stage(300)])
+    moved = {"timer": {"mode": "running", "initial": 300}, "advance": True}
+    after_end = timer_scenario(
+        done, {"mode": "completed", "initial": 300}, [300, None, True], after=moved
+    )
+    assert after_end["stages"] == [timed_stage(300), timed_stage(300, "id-1")]
+    assert outcome(after_end) == CONFIRMED
+    # On a cook that never had one: the stage gets its first timer.
+    plain = running_cook([timed_stage(None)])
+    counting = {"timer": {"mode": "running", "initial": 300}}
+    first = timer_scenario(plain, {"mode": "idle"}, [300, "off", True], after=counting)
+    stage, last = first["stages"]
+    assert stage == timed_stage(300)
+    assert last["do"]["type"] == "stop"
+    assert outcome(first) == CONFIRMED
+
+
 PROBE_STAGE = {
     **timed_stage(None),
     "exit": {"conditions": {"and": {"nodes.temperatureProbe.current.celsius": {">=": 60}}}},

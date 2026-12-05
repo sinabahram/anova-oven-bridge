@@ -93,6 +93,9 @@ def test_adjust_route_takes_any_of_the_four_settings() -> None:
         ("/v1/oven/timer", '{"seconds":359941}', "timer_invalid"),
         ("/v1/oven/timer", '{"seconds":60,"start":"now"}', "timer_invalid"),
         ("/v1/oven/timer", '{"seconds":60,"when_done":"later"}', "when_done_invalid"),
+        ("/v1/oven/timer", '{"add_seconds":0}', "timer_invalid"),
+        ("/v1/oven/timer", '{"add_seconds":359941}', "timer_invalid"),
+        ("/v1/oven/timer", '{"seconds":60,"add_seconds":60}', "timer_invalid"),
         ("/v1/oven/cook/adjust", '{"when_done":"later"}', "when_done_invalid"),
         ("/v1/oven/lamp", "{}", "lamp_invalid"),
         ("/v1/oven/lamp", '{"on":"yes"}', "lamp_invalid"),
@@ -111,6 +114,11 @@ def test_timer_and_lamp_routes_accept_their_one_field() -> None:
     )
     ending = validate("/v1/oven/timer", '{"seconds":900,"when_done":"off"}')
     assert ending["timer"] == {"seconds": 900, "when_done": "off"}
+    more = validate("/v1/oven/timer", '{"add_seconds":300,"when_done":"hold"}')
+    assert (more["operation"], more["timer"]) == (
+        "set-timer",
+        {"add_seconds": 300, "when_done": "hold"},
+    )
     lamp = validate("/v1/oven/lamp", '{"on":false}')
     assert (lamp["status"], lamp["operation"], lamp["lamp"]) == (200, "lamp", {"on": False})
 
@@ -381,6 +389,7 @@ def test_lamp_is_not_confirmed_until_the_lamp_node_follows() -> None:
     [
         ({"operation": "adjust", "adjust": {"fan": 33}}, UPDATE),
         ({"operation": "set-timer", "timer": {"seconds": 900}}, UPDATE),
+        ({"operation": "set-timer", "timer": {"add_seconds": 300}}, UPDATE),
         ({"operation": "lamp", "lamp": {"on": True}}, "CMD_APO_SET_LAMP"),
     ],
 )
@@ -530,6 +539,13 @@ class FixtureBridge:
         (["set-timer", "--minutes", "15"], "set-timer", "/v1/oven/timer", {"seconds": 900}),
         (["set-timer", "--timer", "1h30m"], "set-timer", "/v1/oven/timer", {"seconds": 5400}),
         (["set-timer", "--seconds", "90"], "set-timer", "/v1/oven/timer", {"seconds": 90}),
+        (["add-time", "--minutes", "5"], "set-timer", "/v1/oven/timer", {"add_seconds": 300}),
+        (
+            ["add-time", "--timer", "90s", "--when-done", "off"],
+            "set-timer",
+            "/v1/oven/timer",
+            {"add_seconds": 90, "when_done": "off"},
+        ),
         (
             ["set-timer", "--minutes", "10", "--when-done", "off"],
             "set-timer",
@@ -586,6 +602,8 @@ def test_cli_reports_a_refusal_without_waiting(tmp_path: Path) -> None:
         (["set-timer", "--timer", "soon"], "timer_invalid"),
         (["set-timer", "--minutes", "5", "--timer", "5m"], "timer_invalid"),
         (["set-timer", "--minutes", "5", "--when-done", "later"], "when_done_invalid"),
+        (["add-time"], "timer_invalid"),
+        (["add-time", "--minutes", "5", "--seconds", "30"], "timer_invalid"),
         (["adjust", "--when-done", "later"], "when_done_invalid"),
         (["light"], "invalid_arguments"),
         (["light", "dim"], "invalid_arguments"),

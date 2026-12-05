@@ -32,7 +32,7 @@ A caller may send 30 commands a minute. STOP and refresh are counted separately,
 | `/v1/oven/cook/start` | a cook, see below | Starts a cook. Returns early. |
 | `/v1/oven/cook/adjust` | any of `temperature`, `steam`, `fan`, `elements`, `when_done` | Changes the running cook in place. Returns early. |
 | `/v1/oven/cook/temperature` | `temperature` | Changes only the temperature of the running cook. Returns early. |
-| `/v1/oven/timer` | `seconds`, optionally `when_done` | The running cook's current stage ends that many seconds from now, or that long after preheat if its timer has not started. Returns early. |
+| `/v1/oven/timer` | `seconds` or `add_seconds`, optionally `when_done` | With `seconds`, the running cook's current stage ends that many seconds from now, or that long after preheat if its timer has not started. With `add_seconds`, that much is added to the time the timer has left. Returns early. |
 | `/v1/oven/lamp` | `on` (true or false) | Door light. Returns early. |
 | `/v1/oven/stage/advance` | `{}` | Moves a multi-stage cook to its next stage. |
 | `/v1/oven/presets/<name>/start` | `{}` | Starts one of the fixed cooks in `lib/presets.json`. |
@@ -77,7 +77,7 @@ Still refused, because no cook can honour them: a temperature outside 25 to 250 
 ## Bodies for changing a running cook
 
 - Adjust: `{"temperature": {"value": 375, "unit": "F"}, "steam": 20, "fan": 100, "elements": "rear", "when_done": "off"}`, with any subset of those fields.
-- Timer: `{"seconds": 900}` or `{"seconds": 900, "when_done": "off"}`. 1 to 359940 seconds.
+- Timer: `{"seconds": 900}` to set the time left, or `{"add_seconds": 300}` to add to it; one of the two, never both. Either may carry `"when_done": "off"` or `"hold"`. 1 to 359940 seconds. Adding time when the cook has no timer, or its timer has finished, starts a timer of that length. Both are reported as the operation `set-timer`.
 - Lamp: `{"on": true}`.
 
 All but the lamp need a cook to be running; otherwise the answer is `rejected` with `cook_not_active`.

@@ -47,7 +47,7 @@ You then have:
 
 - `script.anova_oven_cook`: fields `style`, `temperature`, `unit`, `minutes`, `steam`, `when_done`.
 - `script.anova_oven_adjust`: fields `temperature`, `unit`, `steam`, `fan`, `elements`, `when_done`. Give only what should change.
-- `script.anova_oven_set_timer`: fields `minutes`, `when_done`.
+- `script.anova_oven_set_timer`: fields `minutes`, `add`, `when_done`. With `add: true` the minutes are added to the time left instead of replacing it.
 - `script.anova_oven_light`: field `on`.
 - `script.anova_oven_stop`.
 

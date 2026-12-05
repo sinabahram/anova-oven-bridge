@@ -36,7 +36,8 @@ How a timed cook ends:
 Change a running cook, without stopping it:
 
 - `anova-oven-control adjust --temperature 375F`, `--steam 20`, `--fan high`, `--elements rear`, in any combination.
-- `anova-oven-control set-timer --minutes 15`: the cook ends 15 minutes from now, or 15 minutes after preheat if it is still heating. This works when there is no timer yet and after a timer has finished ("ten more minutes"). Add `--when-done off` for "and then switch off".
+- `anova-oven-control set-timer --minutes 15`: the cook ends 15 minutes from now, or 15 minutes after preheat if it is still heating. This works when there is no timer yet and after a timer has finished. Add `--when-done off` for "and then switch off".
+- `anova-oven-control add-time --minutes 5`: "five more minutes". It adds to the time left, whether the timer is counting or still waiting for preheat. Use `add-time` when the person asks for more time, and `set-timer` when they say how long is left in total. Do not read the status and do the sum yourself.
 - `anova-oven-control adjust --when-done off` or `--when-done hold` changes only how the cook ends.
 - `anova-oven-control light on` or `light off`. The light is dependable only while a cook is running.
 

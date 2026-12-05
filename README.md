@@ -15,7 +15,7 @@ Getting there took a lot of measuring on a real oven, because several of the ove
 - Starts a cook by style: bake, convection, broil, bottom, air-fry, steam, steam-bake, sous-vide, proof, dehydrate, keep-warm. All eleven were run on a real oven.
 - Takes a temperature in Fahrenheit or Celsius, an optional timer, steam level, probe target, fan speed and heating elements, and up to five steps in one cook.
 - Changes a running cook without stopping it: temperature, steam, fan, heating elements, and whether the oven switches off or holds its temperature at the end.
-- Sets or extends the timer in any situation: a cook with no timer, a timer still waiting for preheat, a timer that is counting, and a timer that has already finished.
+- Sets the timer, or adds time to it, in any situation: a cook with no timer, a timer still waiting for preheat, a timer that is counting, and a timer that has already finished.
 - Switches the door light, and stops the oven.
 - Reports status in display terms: temperature in both units, target, whether it is preheated, time left, steam, fan, door, water tank, and what happens when the cook ends.
 - Fills in whatever a request leaves out, and resolves combinations the oven would refuse, instead of failing. Each such change is listed in the answer. For example, the oven refuses steam unless its fan is on high, so the bridge raises the fan and says so. Steam at 0 percent is plain dry heat and never asks for water.
@@ -104,9 +104,12 @@ bin/anova-oven-control adjust --steam 20
 bin/anova-oven-control adjust --fan high --elements rear
 bin/anova-oven-control set-timer --minutes 15
 bin/anova-oven-control set-timer --minutes 10 --when-done off
+bin/anova-oven-control add-time --minutes 5
 bin/anova-oven-control adjust --when-done hold
 bin/anova-oven-control light on
 ```
+
+`set-timer` says how long the cook has left from now. `add-time` adds to whatever is left, which is what "five more minutes" means.
 
 Stop, and look:
 

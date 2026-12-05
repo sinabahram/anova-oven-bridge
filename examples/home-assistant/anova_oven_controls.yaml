@@ -9,7 +9,7 @@
 # returns a receipt:
 #   script.anova_oven_cook       any style, temperature, timer and steam, and what happens at the end
 #   script.anova_oven_adjust     change the running cook: temperature, steam, fan, heating elements
-#   script.anova_oven_set_timer  set or extend the countdown on the running cook
+#   script.anova_oven_set_timer  set the countdown on the running cook, or add time to it
 #   script.anova_oven_light      door light on or off
 # The bridge fills in whatever is left out and corrects combinations the oven would refuse.
 
@@ -254,11 +254,12 @@ script:
     description: >-
       The running cook's current step ends this many minutes from now, or this many minutes
       after preheat if the oven is still heating. Works on a cook started without a timer and
-      after a timer has finished. Returns the bridge receipt for this request.
+      after a timer has finished. With add set, the minutes are added to the time left
+      instead. Returns the bridge receipt for this request.
     mode: single
     fields:
       minutes:
-        description: Length of the countdown in minutes.
+        description: Length of the countdown in minutes, or the minutes to add.
         required: true
         selector:
           number:
@@ -266,6 +267,12 @@ script:
             max: 1440
             step: 1
             mode: box
+      add:
+        description: >-
+          Add the minutes to the time the timer has left ("five more minutes") instead of
+          setting the time left. Leave out to set it.
+        selector:
+          boolean:
       when_done:
         description: >-
           Change how the cook ends: off switches the oven off, hold keeps the temperature.
@@ -280,8 +287,10 @@ script:
           anova_reply: null
           anova_operation: set-timer
           anova_body: >-
-            {%- set ns = namespace(body={'seconds':
-                ((minutes if minutes is defined and minutes is number else 0) * 60) | round | int}) -%}
+            {%- set seconds = ((minutes if minutes is defined and minutes is number else 0) * 60)
+                | round | int -%}
+            {%- set ns = namespace(body={'add_seconds': seconds}
+                if add is defined and add | bool(false) else {'seconds': seconds}) -%}
             {%- if when_done is defined and when_done is not none
                   and when_done | string | lower in ['off', 'false', 'hold'] -%}
               {%- set ns.body = dict(ns.body,
