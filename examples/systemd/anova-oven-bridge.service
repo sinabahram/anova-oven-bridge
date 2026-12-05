@@ -1,0 +1,35 @@
+# systemd user service for anova-oven-bridge.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp examples/systemd/anova-oven-bridge.service ~/.config/systemd/user/
+#   (edit ExecStart below if this repository is not in ~/anova-oven-bridge)
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now anova-oven-bridge.service
+#   loginctl enable-linger "$USER"
+# The last line keeps the service running while you are logged out.
+#
+# The bridge reads its settings from ~/.config/anova-oven-bridge/anova.env by itself.
+# Follow its log with: journalctl --user -u anova-oven-bridge.service -f
+
+[Unit]
+Description=Anova Precision Oven bridge
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/env node %h/anova-oven-bridge/bin/anova-oven-bridge
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+MemoryMax=192M
+TasksMax=32
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,853 @@
+#!/usr/bin/env node
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { normalizeCookSpec, styleCatalog } = require('../lib/presets.js');
+const { OPERATION_DEADLINES } = require('../lib/protocol.js');
+
+const ENV_FILE = process.env.ANOVA_OVEN_ENV_FILE ||
+  path.join(os.homedir(), '.config', 'anova-oven-bridge', 'anova.env');
+const STATUS_FILE = process.env.ANOVA_BRIDGE_STATUS_FILE || path.join(
+  process.env.ANOVA_BRIDGE_STATE_DIR || path.join(os.homedir(), '.local', 'share', 'anova-oven-bridge'),
+  'status.json',
+);
+const USAGE = [
+  'anova-oven-control <compile|start> [--style <name>] --temperature <value><C|F> [options]',
+  '  Styles: bake, convection, broil, bottom, air-fry, steam, steam-bake, sous-vide, proof,',
+  '  dehydrate, keep-warm (run "anova-oven-control styles" for what each sets and its aliases).',
+  '  Without --style the cook is dry heat, rear element, fan 100.',
+  '  --temperature 330F | --temperature 330 --unit F   (optional for styles with a default)',
+  '  --minutes <n> | --timer <20m|1h30m|90s> | --timer-seconds <60..86400>',
+  '  --timer-start <when-preheated|immediately>   (default when-preheated)',
+  '  --steam <0..100>   (same as --humidity-percent; --humidity-mode is optional)',
+  '  --probe <value><C|F> | --probe-temperature <value> [--probe-unit <C|F>]',
+  '  --fan <0..100|off|low|medium|high>   --elements <top+bottom|rear|top|bottom|top+rear|bottom+rear>',
+  '  --top/--bottom/--rear <true|false>   --mode <dry|wet>   --exit-temperature',
+  '  --then   starts the next stage (up to five stages, run in order)',
+  '  --when-done <off|hold>   after the last timer or probe target: switch off, or hold the',
+  '  temperature (default hold, which is what the oven does by itself)',
+  'anova-oven-control styles  (offline list of styles)',
+  'anova-oven-control adjust [--temperature <value><C|F>] [--steam <0..100>] [--fan <0..100|off|low|',
+  '  medium|high>] [--elements <top+bottom|rear|...>] [--when-done <off|hold>]  (change the running',
+  '  cook in place, any of these together, without stopping it; submits once, waits for the oven)',
+  'anova-oven-control set-temperature --temperature <value> --unit <C|F>  (temperature only)',
+  'anova-oven-control set-timer --minutes <n> | --timer <20m|1h30m|90s> [--when-done <off|hold>]',
+  '  (the running cook ends its current stage that long from now, or that long after preheat if its',
+  '  timer has not started yet; works on a cook started without a timer; --when-done off makes the',
+  '  oven switch itself off at the end, hold keeps it at temperature)',
+  'anova-oven-control light <on|off>  (door lamp; dependable while a cook is running; an idle oven',
+  '  may act late or not at all, and switches the lamp off by itself after about a minute)',
+  'anova-oven-control result --client-operation-id <lowercase-uuid>  (read-only receipt)',
+  'anova-oven-control result  (historical latest command across all callers)',
+  'anova-oven-control status [--no-refresh]  (bridge telemetry; asks the oven to report now when',
+  '  the retained reading is older than 15 s, unless --no-refresh)',
+  'anova-oven-control refresh  (ask the oven to report now; no cooking effect)',
+  'anova-oven-control stop  (STOP once, wait for the oven to list it as processed and report idle',
+  '  with no cook; normally about one second)',
+  'anova-oven-control history --since <ISO8601-with-offset> [--until <ISO8601-with-offset>]',
+  '  [--timezone <IANA-zone>]  (read-only door transitions; default: the time zone of this machine)',
+  'history needs Home Assistant: it reads HASS_URL/HASS_TOKEN from the environment or the env',
+  '  file; max window 7 days.',
+  '',
+  'Nothing needs to be spelled out twice: whatever a request leaves out is filled in, and a',
+  'combination the oven cannot run is resolved instead of refused (the rear element and any steam',
+  'need the fan at 100; fan off with no elements named means top and bottom heat). Every such',
+  'change is listed under "adjusted" in the output. Steam at 0 percent never needs water.',
+  'compile is offline: it validates and prints the normalized stage without any network call.',
+  'start submits exactly once with a client operation id, then reads back its own operation',
+  'from the bridge status file until confirmed/rejected/outcome_unknown or the deadline; it',
+  'never resubmits after a lost response, and an unverified effect is reported as outcome_unknown.',
+].join('\n');
+
+function fail(reason) {
+  process.stdout.write(`${JSON.stringify({ operation: 'local', state: 'rejected', reason })}\n`);
+  return 2;
+}
+
+function flags(argv) {
+  const parsed = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const key = argv[index];
+    if (key === '--exit-temperature') {
+      if (parsed.exit_temperature !== undefined) throw new Error('duplicate_flag');
+      parsed.exit_temperature = true;
+      continue;
+    }
+    if (!key.startsWith('--') || index + 1 >= argv.length || argv[index + 1].startsWith('--')) {
+      throw new Error('invalid_arguments');
+    }
+    const name = key.slice(2).replaceAll('-', '_');
+    if (parsed[name] !== undefined) throw new Error('duplicate_flag');
+    parsed[name] = argv[index + 1];
+    index += 1;
+  }
+  return parsed;
+}
+
+function finite(value, reason) {
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(reason);
+  const number = Number(value);
+  if (!Number.isFinite(number)) throw new Error(reason);
+  return number;
+}
+
+function integer(value, reason) {
+  const number = finite(value, reason);
+  if (!Number.isInteger(number)) throw new Error(reason);
+  return number;
+}
+
+function boolean(value, reason) {
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  throw new Error(reason);
+}
+
+// '330F', '330 F', '165°C', or a bare number with a separate unit flag.
+function quantity(text, unitFlag, reason) {
+  const match = /^(-?\d+(?:\.\d+)?)\s*(?:°|deg(?:rees)?\s*)?([cf]|celsius|fahrenheit)?$/i.exec(String(text).trim());
+  if (!match) throw new Error(reason);
+  const named = (value) => (value === undefined ? undefined : String(value).trim().toUpperCase().charAt(0));
+  const suffix = named(match[2]);
+  const flag = named(unitFlag);
+  if (flag !== undefined && !['C', 'F'].includes(flag)) throw new Error(reason);
+  if (suffix && flag && suffix !== flag) throw new Error(reason);
+  const unit = suffix || flag;
+  if (!unit) throw new Error('temperature_unit_required');
+  return { value: Number(match[1]), unit };
+}
+
+// '20m', '1h30m', '90s', '1:30' (h:mm) or a bare number of minutes.
+function durationSeconds(text) {
+  const value = String(text).trim().toLowerCase();
+  if (/^\d+(\.\d+)?$/.test(value)) return Math.round(Number(value) * 60);
+  const clock = /^(\d+):([0-5]\d)$/.exec(value);
+  if (clock) return Number(clock[1]) * 3600 + Number(clock[2]) * 60;
+  const parts = /^(?:(\d+(?:\.\d+)?)\s*h(?:ours?|rs?)?)?\s*(?:(\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?)?\s*(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?$/.exec(value);
+  if (!parts || (parts[1] === undefined && parts[2] === undefined && parts[3] === undefined)) {
+    throw new Error('timer_invalid');
+  }
+  return Math.round(Number(parts[1] || 0) * 3600 + Number(parts[2] || 0) * 60 + Number(parts[3] || 0));
+}
+
+const FAN_NAMES = { off: 0, low: 33, medium: 67, med: 67, high: 100, max: 100 };
+const TIMER_STARTS = {
+  immediately: 'immediately', now: 'immediately', immediate: 'immediately',
+  'when-preheated': 'when-preheated', preheated: 'when-preheated', 'after-preheat': 'when-preheated',
+};
+const STAGE_FLAGS = new Set([
+  'style', 'mode', 'temperature', 'unit', 'timer_seconds', 'timer_minutes', 'minutes', 'timer',
+  'timer_start', 'humidity_mode', 'humidity_percent', 'steam', 'probe_temperature', 'probe_unit',
+  'probe', 'exit_temperature', 'fan', 'top', 'bottom', 'rear', 'elements',
+]);
+
+// One stage from its flags. Only what the caller gave is put in the request;
+// the bridge fills in the rest (style defaults, humidity mode, timer start,
+// fan and element rules) and reports every adjustment it made.
+function stageSpec(parsed) {
+  if (Object.keys(parsed).some((key) => !STAGE_FLAGS.has(key))) throw new Error('unsupported_flag');
+  const stage = {};
+  if (parsed.style !== undefined) stage.style = parsed.style;
+  if (parsed.mode !== undefined) stage.mode = parsed.mode;
+  if (parsed.temperature !== undefined) {
+    stage.temperature = quantity(parsed.temperature, parsed.unit, 'temperature_invalid');
+  } else if (parsed.style === undefined) {
+    throw new Error('temperature_required');
+  }
+  const durations = ['timer_seconds', 'timer_minutes', 'minutes', 'timer'].filter((key) => parsed[key] !== undefined);
+  if (durations.length > 1) throw new Error('timer_invalid');
+  if (durations.length === 1) {
+    const key = durations[0];
+    const seconds = key === 'timer_seconds' ? integer(parsed[key], 'timer_invalid')
+      : key === 'timer' ? durationSeconds(parsed[key])
+        : Math.round(finite(parsed[key], 'timer_invalid') * 60);
+    stage.timer = { seconds };
+    if (parsed.timer_start !== undefined) {
+      const begin = TIMER_STARTS[String(parsed.timer_start).toLowerCase()];
+      if (!begin) throw new Error('timer_invalid');
+      stage.timer.start = begin;
+    }
+  } else if (parsed.timer_start !== undefined) {
+    throw new Error('timer_fields_required');
+  }
+  const percents = ['humidity_percent', 'steam'].filter((key) => parsed[key] !== undefined);
+  if (percents.length > 1) throw new Error('humidity_invalid');
+  if (percents.length === 1) {
+    stage.humidity = { percent: finite(String(parsed[percents[0]]).replace(/\s*%$/, ''), 'humidity_invalid') };
+    if (parsed.humidity_mode !== undefined) stage.humidity = { mode: parsed.humidity_mode, ...stage.humidity };
+  } else if (parsed.humidity_mode !== undefined) {
+    throw new Error('humidity_fields_required');
+  }
+  if (parsed.probe !== undefined && parsed.probe_temperature !== undefined) throw new Error('probe_invalid');
+  const probe = parsed.probe !== undefined ? parsed.probe : parsed.probe_temperature;
+  if (probe !== undefined) {
+    const fallback = parsed.probe_unit !== undefined ? parsed.probe_unit
+      : stage.temperature ? stage.temperature.unit : parsed.unit;
+    try {
+      stage.probe = quantity(probe, fallback, 'probe_invalid');
+    } catch {
+      throw new Error(parsed.probe_unit === undefined && fallback === undefined ? 'probe_fields_required' : 'probe_invalid');
+    }
+  } else if (parsed.probe_unit !== undefined) {
+    throw new Error('probe_fields_required');
+  }
+  if (parsed.exit_temperature === true) stage.exit_temperature = true;
+  if (parsed.fan !== undefined) {
+    const named = FAN_NAMES[String(parsed.fan).toLowerCase()];
+    stage.fan = named !== undefined ? named : integer(parsed.fan, 'fan_invalid');
+  }
+  const elementFlags = ['top', 'bottom', 'rear'].filter((name) => parsed[name] !== undefined);
+  if (parsed.elements !== undefined) {
+    if (elementFlags.length) throw new Error('element_flag_invalid');
+    stage.elements = parsed.elements;
+  } else if (elementFlags.length) {
+    stage.elements = {};
+    for (const name of elementFlags) stage.elements[name] = boolean(parsed[name], 'element_flag_invalid');
+  }
+  return stage;
+}
+
+// Stages are separated by --then: up to five, run in order.
+// --when-done off|hold applies to the whole cook: switch off, or hold the last
+// stage's temperature, once the last stage's timer ends or its probe target is reached.
+function cookSpec(argv) {
+  const groups = [[]];
+  let whenDone;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--when-done') {
+      if (whenDone !== undefined) throw new Error('duplicate_flag');
+      whenDone = String(argv[index + 1] ?? '').toLowerCase();
+      if (!['off', 'hold'].includes(whenDone)) throw new Error('when_done_invalid');
+      index += 1;
+    } else if (arg === '--then') {
+      groups.push([]);
+    } else {
+      groups[groups.length - 1].push(arg);
+    }
+  }
+  if (groups.some((group) => group.length === 0)) throw new Error('invalid_arguments');
+  const spec = { stages: groups.map((group) => stageSpec(flags(group))) };
+  if (whenDone !== undefined) spec.when_done = whenDone;
+  return spec;
+}
+
+function summary(normalized) {
+  return normalized.stages.map((stage) => {
+    const item = {
+      mode: stage.bulb,
+      temperature: { unit: 'C', value: stage.cavity_c },
+      fan: stage.fan,
+      elements: stage.elements,
+    };
+    if (stage.duration_s !== undefined) {
+      item.timer = { seconds: stage.duration_s, start: stage.timer_start };
+    }
+    if (stage.humidity) item.humidity = stage.humidity;
+    if (stage.probe_c !== undefined) item.probe = { unit: 'C', value: stage.probe_c };
+    if (stage.exit_temperature === true) item.exit_temperature = true;
+    if (stage.style) item.style = stage.style;
+    if (stage.adjusted) item.adjusted = stage.adjusted;
+    return item;
+  });
+}
+
+function loadEnvironment() {
+  const loaded = {};
+  const text = fs.readFileSync(ENV_FILE, 'utf8');
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const separator = trimmed.indexOf('=');
+    if (separator < 1) continue;
+    const key = trimmed.slice(0, separator).trim();
+    let value = trimmed.slice(separator + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    loaded[key] = value;
+  }
+  return { ...loaded, ...process.env };
+}
+
+const TERMINAL = ['rejected', 'confirmed', 'outcome_unknown'];
+
+function deadline(name, fallback) {
+  const raw = process.env[name];
+  const value = raw === undefined || raw === '' ? NaN : Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function connectionRefused(error) {
+  const cause = error && error.cause;
+  if (!cause) return false;
+  if (cause.code === 'ECONNREFUSED') return true;
+  return Array.isArray(cause.errors) && cause.errors.some((item) => item && item.code === 'ECONNREFUSED');
+}
+
+function readOperation(clientOperationId) {
+  let status;
+  try {
+    status = JSON.parse(fs.readFileSync(path.resolve(STATUS_FILE), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
+  const operations = Array.isArray(status.operations) ? status.operations : [];
+  const matches = operations.filter((item) => item?.client_operation_id === clientOperationId);
+  if (matches.length !== 1) return null;
+  const [record] = matches;
+  if (!['start', 'stop', 'advance', 'replace-tail', 'set-temperature', 'adjust', 'set-timer', 'lamp'].includes(record.operation) ||
+      ![...TERMINAL, 'sent', 'acknowledged'].includes(record.state) ||
+      typeof record.reason !== 'string' || !record.reason.trim() ||
+      typeof record.operation_id !== 'string' || !record.operation_id.trim() ||
+      operations.some((other) => other !== record && other?.operation_id === record.operation_id)) {
+    return null;
+  }
+  return record;
+}
+
+// Poll the bridge's status document for THIS operation (by client id), never
+// for whichever command happened last, until it is terminal or the bounded
+// readback deadline passes.
+async function readback(clientOperationId, timeoutMs, operationId, operation = 'start') {
+  const until = Date.now() + timeoutMs;
+  for (;;) {
+    const record = readOperation(clientOperationId);
+    if (record && (record.operation !== operation ||
+        (operationId !== undefined && record.operation_id !== operationId))) {
+      return { operation, operation_id: null, state: 'outcome_unknown',
+        reason: 'operation_mismatch' };
+    }
+    if ((record && TERMINAL.includes(record.state)) || Date.now() >= until) return record;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(250, Math.max(1, until - Date.now()))));
+  }
+}
+
+// After a cook ends the oven keeps publishing its last heater reading until its
+// next idle report, about thirty seconds later (measured 2026-12-05). Say so
+// next to the number, so an idle oven is not read as still heating.
+function powerNote(mode, watts) {
+  return mode === 'idle' && Number(watts) > 0
+    ? { element_power_note: 'last reading from the cook; an idle oven renews it within about 30 seconds' }
+    : {};
+}
+
+// What the oven showed in the status document that carries this command's
+// own outcome, so one command returns the outcome and the readings together.
+function ovenSnapshot() {
+  try {
+    const status = JSON.parse(fs.readFileSync(path.resolve(STATUS_FILE), 'utf8'));
+    const entities = status.entities || {};
+    const value = (name) => entities[`sensor.kitchen_anova_oven_${name}`] ?? null;
+    return {
+      device_updated: typeof status.device_updated === 'string' ? status.device_updated : null,
+      mode: value('mode'), cook_session: value('cook_session'), timer: value('timer'),
+      door: value('door_state'), element_power_watts: value('element_power'),
+      ...powerNote(value('mode'), value('element_power')),
+      temperature_c: value('current_temperature'), target_c: value('target_temperature'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// The normalized stages of the cook this invocation submitted, shown with the
+// outcome whenever a style was named or anything was filled in or adjusted.
+let SETTINGS = null;
+let WHEN_DONE = null;
+
+function report(record, clientOperationId, responseLost, readBack = true) {
+  const observedTerminal = readBack && TERMINAL.includes(record.state);
+  const summary = {
+    operation: record.operation || 'start',
+    operation_id: record.operation_id ?? null,
+    client_operation_id: clientOperationId,
+    state: observedTerminal ? record.state : 'outcome_unknown',
+    reason: observedTerminal ? record.reason : 'confirmation_unverified',
+    submitted: true,
+    response_lost: responseLost,
+    effect: {
+      last_observed_state: record.state,
+      last_observed_reason: record.reason ?? null,
+      diagnostics: record.diagnostics ?? null,
+      evidence: record.evidence ?? null,
+    },
+    oven: observedTerminal ? ovenSnapshot() : null,
+  };
+  if (SETTINGS && (WHEN_DONE || SETTINGS.some((stage) => stage.style || stage.adjusted))) summary.settings = SETTINGS;
+  if (WHEN_DONE) summary.when_done = WHEN_DONE;
+  process.stdout.write(`${JSON.stringify(summary)}\n`);
+  return summary.state === 'confirmed' ? 0 : 2;
+}
+
+// Exactly one submission per invocation, correlated by a client operation id.
+// A lost response after a possible dispatch is read back by that id; it is
+// never resubmitted. The deadlines cover the bridge's own auth-gap wait before
+// dispatch and its confirmation window after it, so a slow-but-legitimate
+// dispatch is not misreported as a rejection.
+async function start(spec) {
+  const env = loadEnvironment();
+  const bind = env.ANOVA_BRIDGE_HTTP_BIND;
+  const token = env.ANOVA_BRIDGE_COMMAND_TOKEN;
+  const port = env.ANOVA_BRIDGE_HTTP_PORT || '8787';
+  if (!bind || !token) throw new Error('operator_auth_unavailable');
+  const submitTimeoutMs = deadline('ANOVA_OVEN_SUBMIT_TIMEOUT_MS', OPERATION_DEADLINES.cli_submit_timeout_ms);
+  const readbackTimeoutMs = deadline('ANOVA_OVEN_READBACK_TIMEOUT_MS', OPERATION_DEADLINES.cli_readback_timeout_ms);
+  const clientOperationId = crypto.randomUUID();
+  let response;
+  let result;
+  let operationId;
+  try {
+    response = await fetch(`http://${bind}:${port}/v1/oven/cook/start`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'X-Anova-Operation-Id': clientOperationId,
+      },
+      body: JSON.stringify(spec),
+      signal: AbortSignal.timeout(submitTimeoutMs),
+    });
+    // Headers alone do not establish an outcome. Body decoding, JSON parsing,
+    // and a malformed or uncorrelated reply can all hide a dispatched command.
+    result = await response.json();
+    const accepted = response.status === 202 || response.status === 200;
+    const object = result && typeof result === 'object' && !Array.isArray(result);
+    const correlated = object && result.client_operation_id === clientOperationId;
+    if (object && (correlated || result.client_operation_id === undefined) &&
+        typeof result.operation_id === 'string' && result.operation_id.trim()) {
+      operationId = result.operation_id;
+    }
+    const legacyRejection = object && !accepted && result.state === 'rejected' &&
+      result.client_operation_id === undefined && result.operation_id == null;
+    const valid = (correlated || legacyRejection) && result.operation === 'start' &&
+      typeof result.reason === 'string' && result.reason.trim() && (
+        accepted
+          ? operationId && ['sent', 'acknowledged', 'confirmed', 'outcome_unknown'].includes(result.state)
+          : ['rejected', 'outcome_unknown'].includes(result.state)
+      );
+    if (!valid) throw new Error('response_shape_lost');
+  } catch (error) {
+    if (!response && connectionRefused(error)) throw error; // nothing reached the bridge
+    // The request may have reached the bridge: possible dispatch, response lost.
+    const record = await readback(clientOperationId, readbackTimeoutMs, operationId);
+    if (record) return report(record, clientOperationId, true);
+    process.stdout.write(`${JSON.stringify({
+      operation: 'start',
+      operation_id: null,
+      client_operation_id: clientOperationId,
+      state: 'outcome_unknown',
+      reason: 'response_lost',
+      submitted: true,
+      response_lost: true,
+      effect: null,
+    })}\n`);
+    return 2;
+  }
+  if (!(response.status === 202 || response.status === 200) || !result.operation_id) {
+    process.stdout.write(`${JSON.stringify({ ...result, client_operation_id: clientOperationId, submitted: true, response_lost: false })}\n`);
+    return 2;
+  }
+  const record = await readback(clientOperationId, readbackTimeoutMs, operationId);
+  return report(record || result, clientOperationId, false, Boolean(record));
+}
+
+function result(args) {
+  if (args.length) {
+    const [flag, id] = args;
+    if (args.length !== 2 || flag !== '--client-operation-id' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) {
+      return fail('invalid_arguments');
+    }
+    const record = readOperation(id) || { operation: 'result', client_operation_id: id,
+      operation_id: null, state: 'outcome_unknown', reason: 'operation_unavailable' };
+    process.stdout.write(`${JSON.stringify(record)}\n`);
+    return record.state === 'confirmed' ? 0 : 2;
+  }
+  const status = JSON.parse(fs.readFileSync(path.resolve(STATUS_FILE), 'utf8'));
+  if (!status?.latest_command) return fail('no_command_result');
+  process.stdout.write(`${JSON.stringify({ ...status.latest_command, historical: true })}\n`);
+  return 0;
+}
+
+// A small typed command (change the running cook, set the timer, the lamp).
+// One submission with its own client operation id, then the same own-operation
+// readback as start.
+async function submit(route, operation, payload) {
+  // Without the bridge address and token nothing can be sent: fail before any attempt.
+  const env = loadEnvironment();
+  if (!env.ANOVA_BRIDGE_HTTP_BIND || !env.ANOVA_BRIDGE_COMMAND_TOKEN) throw new Error('operator_auth_unavailable');
+  const clientOperationId = crypto.randomUUID();
+  const lost = { operation, operation_id: null, state: 'outcome_unknown',
+    reason: 'response_lost' };
+  let reply;
+  try {
+    reply = await bridgePost(route,
+      deadline('ANOVA_OVEN_SUBMIT_TIMEOUT_MS', OPERATION_DEADLINES.cli_submit_timeout_ms),
+      { 'X-Anova-Operation-Id': clientOperationId }, JSON.stringify(payload));
+  } catch (error) {
+    if (connectionRefused(error)) throw error;
+    reply = null;
+  }
+  const body = reply && reply.body && typeof reply.body === 'object' ? reply.body : null;
+  if (body && body.state === 'rejected') {
+    // Refused before dispatch (validation, precondition or rate limit): nothing was sent.
+    process.stdout.write(`${JSON.stringify({ operation, ...body,
+      client_operation_id: clientOperationId, submitted: false })}\n`);
+    return 2;
+  }
+  const record = await readback(clientOperationId,
+    deadline('ANOVA_OVEN_READBACK_TIMEOUT_MS', OPERATION_DEADLINES.cli_readback_timeout_ms),
+    body && typeof body.operation_id === 'string' ? body.operation_id : undefined, operation);
+  return report(record || body || lost, clientOperationId, reply === null, Boolean(record));
+}
+
+// One authenticated POST to a fixed bridge route; the exact {} body unless given.
+async function bridgePost(route, timeoutMs, extraHeaders = {}, body = '{}') {
+  const env = loadEnvironment();
+  const bind = env.ANOVA_BRIDGE_HTTP_BIND;
+  const token = env.ANOVA_BRIDGE_COMMAND_TOKEN;
+  const port = env.ANOVA_BRIDGE_HTTP_PORT || '8787';
+  if (!bind || !token) throw new Error('operator_auth_unavailable');
+  const response = await fetch(`http://${bind}:${port}${route}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...extraHeaders },
+    body,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+// Ask the oven to report now. No cooking effect; see the bridge documentation.
+async function refresh() {
+  const { body } = await bridgePost('/v1/oven/refresh', 15000);
+  process.stdout.write(`${JSON.stringify(body)}\n`);
+  return body && body.fresh === true ? 0 : 2;
+}
+
+// STOP exactly once and wait for the bridge's own confirmation of this request
+// (fresh idle, no cook, no timer, zero watts on all three elements).
+async function stop() {
+  const clientOperationId = crypto.randomUUID();
+  let reply;
+  try {
+    reply = await bridgePost('/v1/oven/stop', OPERATION_DEADLINES.stop_confirm_ms + 10000,
+      { 'X-Anova-Operation-Id': clientOperationId });
+  } catch (error) {
+    if (connectionRefused(error)) throw error;
+    const record = readOperation(clientOperationId);
+    process.stdout.write(`${JSON.stringify(record || { operation: 'stop', client_operation_id: clientOperationId,
+      operation_id: null, state: 'outcome_unknown', reason: 'response_lost', submitted: true })}\n`);
+    return record && record.state === 'confirmed' ? 0 : 2;
+  }
+  const confirmed = Boolean(reply.body) && reply.body.state === 'confirmed';
+  if (confirmed) {
+    // The status document trails the reply by one publish pass; wait for the
+    // pass that carries this STOP so the readings below are the confirming ones.
+    const until = Date.now() + 5000;
+    while (Date.now() < until && !TERMINAL.includes(readOperation(clientOperationId)?.state)) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  process.stdout.write(`${JSON.stringify({ ...reply.body, client_operation_id: clientOperationId, submitted: true,
+    oven: confirmed ? ovenSnapshot() : null })}\n`);
+  return confirmed ? 0 : 2;
+}
+
+// One definition of a fresh status document, shared by the summary and by the
+// decision to ask the oven for a new reading.
+function documentFresh(status, now) {
+  const entities = status.entities || {};
+  const ages = [status.updated, status.last_seen].map((time) => now - Date.parse(time));
+  // Device time of the exact sample the document was written from. Receipt
+  // time alone is not device age: an old reading delivered just now is not
+  // fresh. A document without it (legacy bridge) is no evidence and fails closed.
+  const deviceAge = typeof status.device_updated === 'string'
+    ? now - Date.parse(status.device_updated) : NaN;
+  return status.available === true && status.telemetry_conflict === false &&
+    entities['binary_sensor.kitchen_anova_oven_data_fresh'] === 'on' &&
+    ages.every((age) => Number.isFinite(age) && age >= 0 && age <= 15000) &&
+    Number.isFinite(deviceAge) && deviceAge >= -5000 && deviceAge <= 15000;
+}
+
+function statusFresh() {
+  try {
+    return documentFresh(JSON.parse(fs.readFileSync(path.resolve(STATUS_FILE), 'utf8')), Date.now());
+  } catch {
+    return false;
+  }
+}
+
+// Read-only fast paths share the installed command: no discovery or temporary code.
+function statusSummary(refreshed = null) {
+  const status = JSON.parse(fs.readFileSync(path.resolve(STATUS_FILE), 'utf8'));
+  const entities = status.entities || {};
+  const now = Date.now();
+  const fresh = documentFresh(status, now);
+  const value = (name) => entities[`sensor.kitchen_anova_oven_${name}`] ?? null;
+  process.stdout.write(`${JSON.stringify({
+    operation: 'status', read_only: true, fresh, refreshed, observed_at: new Date(now).toISOString(),
+    last_seen: status.last_seen ?? null,
+    device_updated: typeof status.device_updated === 'string' ? status.device_updated : null,
+    mode: value('mode'), cook_session: value('cook_session'),
+    timer: value('timer'), door: value('door_state'), element_power_watts: value('element_power'),
+    ...powerNote(value('mode'), value('element_power')),
+    temperature_c: value('current_temperature'), target_c: value('target_temperature'),
+    fan: value('fan'), connectivity: value('connectivity'),
+    app_control_available: entities['binary_sensor.kitchen_anova_oven_app_control_available'] ?? null,
+    // The running cook in display terms: settings, progress, and what happens at the end.
+    ...(status.readout && typeof status.readout === 'object' ? { readout: status.readout } : {}),
+    latest_command: status.latest_command ? {
+      operation: status.latest_command.operation, state: status.latest_command.state,
+      reason: status.latest_command.reason, finished_at: status.latest_command.finished_at,
+    } : null,
+  })}\n`);
+  return fresh ? 0 : 2;
+}
+
+const DOOR_ENTITIES = ['sensor.kitchen_anova_oven_door_state', 'binary_sensor.kitchen_anova_oven_door_open'];
+
+function historyOptions(argv) {
+  let options;
+  try { options = flags(argv); } catch { throw new Error('history_arguments_invalid'); }
+  const timestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+  if (Object.keys(options).some((key) => !['since', 'until', 'timezone'].includes(key)) ||
+      !timestamp.test(options.since || '') ||
+      (options.until !== undefined && !timestamp.test(options.until))) {
+    throw new Error('history_arguments_invalid');
+  }
+  const start = Date.parse(options.since);
+  const end = options.until === undefined ? Date.now() : Date.parse(options.until);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start ||
+      end - start > 7 * 86400000 || end > Date.now() + 1000) {
+    throw new Error('history_window_invalid');
+  }
+  const timezone = options.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  try { new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(start); }
+  catch { throw new Error('history_arguments_invalid'); }
+  return { start, end, timezone };
+}
+
+function doorHistory(rows, entity, options) {
+  const normalize = (state) => ['open', 'on'].includes(state) ? 'open' :
+    ['closed', 'off'].includes(state) ? 'closed' : 'unknown';
+  const local = (time) => new Intl.DateTimeFormat('en-CA', {
+    timeZone: options.timezone, dateStyle: 'short', timeStyle: 'long', hourCycle: 'h23',
+  }).format(time);
+  const transitions = [];
+  let previous = null;
+  let opened = null;
+  let latestClose = null;
+  let completed = 0;
+  let gap = false;
+  let previousTime = -Infinity;
+  for (const [index, row] of rows.entries()) {
+    const time = Date.parse(row.last_changed);
+    if (row.entity_id !== entity || !Number.isFinite(time) || time < previousTime ||
+        time > options.end) throw new Error('invalid_history');
+    previousTime = time;
+    const state = normalize(row.state);
+    // Recorder's first row is an initial state, never an observed transition.
+    if (index === 0 || time <= options.start) { previous = state; continue; }
+    if (state === previous) continue;
+    if (state === 'unknown' || previous === 'unknown') gap = true;
+    if (state === 'open' && previous === 'closed') opened = time;
+    if (state === 'closed' && previous === 'open') {
+      latestClose = time;
+      if (opened !== null) completed += 1;
+      opened = null;
+    }
+    if (state === 'unknown') opened = null;
+    transitions.push({ state, at: new Date(time).toISOString(), local: local(time) });
+    previous = state;
+  }
+  return { entity_id: entity, transitions, completed_cycles: completed, gaps: gap,
+    latest_closed_at: latestClose === null ? null : new Date(latestClose).toISOString(),
+    latest_closed_local: latestClose === null ? null : local(latestClose),
+    elapsed_since_close_seconds: latestClose === null ? null : (options.end - latestClose) / 1000,
+    final_state: previous };
+}
+
+async function history(options) {
+  // Read only these two existing credential keys. Never print credentials or server error bodies.
+  const envFile = process.env.ANOVA_HISTORY_ENV_FILE || ENV_FILE;
+  const env = {};
+  if (!(process.env.HASS_URL && process.env.HASS_TOKEN)) {
+    for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      const match = line.match(/^\s*(HASS_URL|HASS_TOKEN)\s*=\s*(.*?)\s*$/);
+      if (match) {
+        let value = match[2];
+        if ((value.startsWith('"') && value.endsWith('"')) ||
+            (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+        env[match[1]] = value;
+      }
+    }
+  }
+  const base = process.env.HASS_URL || env.HASS_URL;
+  const token = process.env.HASS_TOKEN || env.HASS_TOKEN;
+  if (!base || !token) throw new Error('history_auth_unavailable');
+  const url = new URL(`/api/history/period/${encodeURIComponent(new Date(options.start).toISOString())}`, base);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('invalid_url');
+  url.searchParams.set('filter_entity_id', DOOR_ENTITIES.join(','));
+  url.searchParams.set('end_time', new Date(options.end).toISOString());
+  url.searchParams.set('no_attributes', '');
+  const response = await fetch(url, { method: 'GET', redirect: 'error',
+    headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(4000) });
+  if (!response.ok) throw new Error('history_http_failed');
+  const data = await response.json();
+  if (!Array.isArray(data)) throw new Error('invalid_history');
+  const sensors = [];
+  for (const rows of data) {
+    if (!Array.isArray(rows)) throw new Error('invalid_history');
+    if (rows.length === 0) continue;
+    const entity = rows[0].entity_id;
+    if (!DOOR_ENTITIES.includes(entity) || sensors.some((item) => item.entity_id === entity)) {
+      throw new Error('invalid_history');
+    }
+    sensors.push(doorHistory(rows, entity, options));
+  }
+  process.stdout.write(`${JSON.stringify({ operation: 'history', read_only: true,
+    since: new Date(options.start).toISOString(), as_of: new Date(options.end).toISOString(),
+    timezone: options.timezone, food_loading_proven: false, sensors,
+    missing_entities: DOOR_ENTITIES.filter((entity) => !sensors.some((item) => item.entity_id === entity)),
+  })}\n`);
+  return 0;
+}
+
+async function main(argv) {
+  const operation = argv[0];
+  if (operation === 'help' && argv.length === 1) {
+    process.stdout.write(`${USAGE}\n`);
+    return 0;
+  }
+  if (operation === 'result') {
+    try { return result(argv.slice(1)); } catch { return fail('status_unavailable'); }
+  }
+  if (operation === 'status' && (argv.length === 1 || (argv.length === 2 && argv[1] === '--no-refresh'))) {
+    let refreshed = null;
+    if (argv.length === 1 && !statusFresh()) {
+      // The retained reading is old: ask the oven to report now, then read the
+      // document the bridge wrote from that reading.
+      try { refreshed = (await bridgePost('/v1/oven/refresh', 15000)).body?.fresh === true; }
+      catch { refreshed = false; }
+    }
+    try { return statusSummary(refreshed); } catch { return fail('status_unavailable'); }
+  }
+  if (operation === 'set-temperature') {
+    let options;
+    try { options = flags(argv.slice(1)); } catch { return fail('invalid_arguments'); }
+    const value = Number(options.temperature);
+    if (Object.keys(options).some((key) => !['temperature', 'unit'].includes(key)) ||
+        !/^-?\d+(\.\d+)?$/.test(String(options.temperature ?? '')) || !['C', 'F'].includes(options.unit)) {
+      return fail('invalid_arguments');
+    }
+    try {
+      return await submit('/v1/oven/cook/temperature', 'set-temperature', { temperature: { value, unit: options.unit } });
+    } catch { return fail('bridge_unavailable'); }
+  }
+  if (operation === 'adjust') {
+    // Any of --temperature, --steam, --fan and elements, applied together to the running cook.
+    let options;
+    const body = {};
+    try {
+      options = flags(argv.slice(1));
+      const allowed = ['temperature', 'unit', 'steam', 'humidity_percent', 'fan', 'elements', 'top', 'bottom', 'rear', 'when_done'];
+      if (Object.keys(options).some((key) => !allowed.includes(key))) throw new Error('unsupported_flag');
+      if (options.temperature !== undefined) body.temperature = quantity(options.temperature, options.unit, 'temperature_invalid');
+      if (options.steam !== undefined && options.humidity_percent !== undefined) throw new Error('humidity_invalid');
+      const steam = options.steam !== undefined ? options.steam : options.humidity_percent;
+      if (steam !== undefined) body.steam = finite(String(steam).replace(/\s*%$/, ''), 'humidity_invalid');
+      if (options.fan !== undefined) {
+        const named = FAN_NAMES[String(options.fan).toLowerCase()];
+        body.fan = named !== undefined ? named : integer(options.fan, 'fan_invalid');
+      }
+      const named = ['top', 'bottom', 'rear'].filter((name) => options[name] !== undefined);
+      if (options.elements !== undefined) {
+        if (named.length) throw new Error('element_flag_invalid');
+        body.elements = options.elements;
+      } else if (named.length) {
+        body.elements = {};
+        for (const name of named) body.elements[name] = boolean(options[name], 'element_flag_invalid');
+      }
+      if (options.when_done !== undefined) {
+        if (!['off', 'hold'].includes(options.when_done)) throw new Error('when_done_invalid');
+        body.when_done = options.when_done;
+      }
+      if (!Object.keys(body).length) throw new Error('invalid_arguments');
+    } catch (error) {
+      return fail(error && error.message ? error.message : 'invalid_arguments');
+    }
+    try { return await submit('/v1/oven/cook/adjust', 'adjust', body); } catch { return fail('bridge_unavailable'); }
+  }
+  if (operation === 'set-timer') {
+    let seconds;
+    let end;
+    try {
+      const options = flags(argv.slice(1));
+      end = options.when_done;
+      if (end !== undefined && !['off', 'hold'].includes(end)) throw new Error('when_done_invalid');
+      delete options.when_done;
+      const given = ['timer', 'minutes', 'timer_minutes', 'timer_seconds', 'seconds'].filter((key) => options[key] !== undefined);
+      if (given.length !== 1 || Object.keys(options).length !== 1) throw new Error('timer_invalid');
+      const key = given[0];
+      seconds = key === 'timer' ? durationSeconds(options[key])
+        : ['seconds', 'timer_seconds'].includes(key) ? integer(options[key], 'timer_invalid')
+          : Math.round(finite(options[key], 'timer_invalid') * 60);
+    } catch (error) {
+      return fail(error && error.message ? error.message : 'invalid_arguments');
+    }
+    try {
+      return await submit('/v1/oven/timer', 'set-timer', { seconds, ...(end ? { when_done: end } : {}) });
+    } catch { return fail('bridge_unavailable'); }
+  }
+  if (operation === 'light' || operation === 'lamp') {
+    if (argv.length !== 2 || !['on', 'off'].includes(argv[1])) return fail('invalid_arguments');
+    try { return await submit('/v1/oven/lamp', 'lamp', { on: argv[1] === 'on' }); } catch { return fail('bridge_unavailable'); }
+  }
+  if (operation === 'refresh' && argv.length === 1) {
+    try { return await refresh(); } catch { return fail('bridge_unavailable'); }
+  }
+  if (operation === 'stop' && argv.length === 1) {
+    try { return await stop(); } catch { return fail('bridge_unavailable'); }
+  }
+  if (operation === 'history') {
+    let options;
+    try { options = historyOptions(argv.slice(1)); }
+    catch (error) { return fail(error.message); }
+    try { return await history(options); } catch { return fail('history_unavailable'); }
+  }
+  if (operation === 'styles' && argv.length === 1) {
+    process.stdout.write(`${JSON.stringify({ operation, styles: styleCatalog() })}\n`);
+    return 0;
+  }
+  if (!['compile', 'start'].includes(operation)) return fail('usage');
+  let spec;
+  let normalized;
+  try {
+    spec = cookSpec(argv.slice(1));
+    normalized = normalizeCookSpec(spec);
+  } catch (error) {
+    return fail(error && (error.code || error.message) ? error.code || error.message : 'invalid_arguments');
+  }
+  if (operation === 'compile') {
+    process.stdout.write(`${JSON.stringify({ operation, state: 'validated', stages: summary(normalized),
+      ...(normalized.when_done ? { when_done: normalized.when_done } : {}) })}\n`);
+    return 0;
+  }
+  SETTINGS = summary(normalized);
+  WHEN_DONE = normalized.when_done || null;
+  try {
+    return await start(spec);
+  } catch {
+    return fail('bridge_unavailable');
+  }
+}
+
+main(process.argv.slice(2)).then((code) => {
+  process.exitCode = code;
+});

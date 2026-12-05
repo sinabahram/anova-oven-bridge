@@ -1,0 +1,77 @@
+[
+  {
+    "id": "dry-preheat-180",
+    "route": "/v1/oven/presets/dry-preheat-180/start",
+    "entity_id": "script.anova_oven_preheat_dry_180",
+    "alias": "Preheat Anova Oven Dry to 180 Degrees",
+    "title": "Dry Preheat 180",
+    "stages": [{"title": "Dry preheat", "bulb": "dry", "cavity_c": 180, "fan": 100, "elements": "rear", "vent": "closed"}]
+  },
+  {
+    "id": "dry-bake-180-30-preheated",
+    "route": "/v1/oven/presets/dry-bake-180-30-preheated/start",
+    "entity_id": "script.anova_oven_bake_dry_180_for_30_minutes",
+    "alias": "Bake Anova Oven Dry at 180 Degrees for 30 Minutes",
+    "title": "Dry Bake 180 for 30 Minutes",
+    "stages": [{"title": "Dry bake", "bulb": "dry", "cavity_c": 180, "duration_s": 1800, "timer_start": "when-preheated", "fan": 100, "elements": "rear", "vent": "closed"}]
+  },
+  {
+    "id": "dry-hold-90-30-now",
+    "route": "/v1/oven/presets/dry-hold-90-30-now/start",
+    "entity_id": "script.anova_oven_hold_dry_90_for_30_minutes",
+    "alias": "Hold Anova Oven Dry at 90 Degrees for 30 Minutes",
+    "title": "Dry Hold 90 for 30 Minutes",
+    "stages": [{"title": "Dry hold", "bulb": "dry", "cavity_c": 90, "duration_s": 1800, "timer_start": "immediately", "fan": 100, "elements": "rear", "vent": "closed"}]
+  },
+  {
+    "id": "proof-30-70rh-60-preheated",
+    "route": "/v1/oven/presets/proof-30-70rh-60-preheated/start",
+    "entity_id": "script.anova_oven_proof_30_at_70_percent_humidity",
+    "alias": "Proof in Anova Oven at 30 Degrees and 70 Percent Humidity",
+    "title": "Proof 30 at 70 Percent Humidity",
+    "stages": [{"title": "Proof", "bulb": "wet", "cavity_c": 30, "duration_s": 3600, "timer_start": "when-preheated", "humidity": {"mode": "relative-humidity", "percent": 70}, "fan": 100, "elements": "rear", "vent": "closed"}]
+  },
+  {
+    "id": "wet-55-70rh-60-preheated",
+    "route": "/v1/oven/presets/wet-55-70rh-60-preheated/start",
+    "entity_id": "script.anova_oven_cook_wet_55_at_70_percent_humidity",
+    "alias": "Cook in Anova Oven Wet at 55 Degrees and 70 Percent Humidity",
+    "title": "Wet Cook 55 at 70 Percent Humidity",
+    "stages": [{"title": "Wet cook", "bulb": "wet", "cavity_c": 55, "duration_s": 3600, "timer_start": "when-preheated", "humidity": {"mode": "relative-humidity", "percent": 70}, "fan": 100, "elements": "rear", "vent": "closed"}]
+  },
+  {
+    "id": "steam-100-100pct-20-preheated",
+    "route": "/v1/oven/presets/steam-100-100pct-20-preheated/start",
+    "entity_id": "script.anova_oven_steam_100_for_20_minutes",
+    "alias": "Steam in Anova Oven at 100 Degrees for 20 Minutes",
+    "title": "Steam 100 for 20 Minutes",
+    "stages": [{"title": "Steam", "bulb": "wet", "cavity_c": 100, "duration_s": 1200, "timer_start": "when-preheated", "humidity": {"mode": "steam-percentage", "percent": 100}, "fan": 100, "elements": "rear", "vent": "closed"}]
+  },
+  {
+    "id": "steam-bake-190-30pct-30-preheated",
+    "route": "/v1/oven/presets/steam-bake-190-30pct-30-preheated/start",
+    "entity_id": "script.anova_oven_bake_190_with_30_percent_steam",
+    "alias": "Bake in Anova Oven at 190 Degrees with 30 Percent Steam",
+    "title": "Steam Bake 190 at 30 Percent",
+    "stages": [{"title": "Steam bake", "bulb": "dry", "cavity_c": 190, "duration_s": 1800, "timer_start": "when-preheated", "humidity": {"mode": "steam-percentage", "percent": 30}, "fan": 100, "elements": "rear", "vent": "closed"}]
+  },
+  {
+    "id": "dry-180-two-stage",
+    "route": "/v1/oven/presets/dry-180-two-stage/start",
+    "entity_id": "script.anova_oven_start_two_stage_dry_bake",
+    "alias": "Start Anova Oven Two Stage Dry Bake",
+    "title": "Two Stage Dry Bake",
+    "stages": [
+      {"title": "Dry preheat", "bulb": "dry", "cavity_c": 180, "exit_temperature": true, "fan": 100, "elements": "rear", "vent": "closed"},
+      {"title": "Dry bake", "bulb": "dry", "cavity_c": 180, "duration_s": 1800, "timer_start": "immediately", "fan": 100, "elements": "rear", "vent": "closed"}
+    ]
+  },
+  {
+    "id": "probe-roast-180-to-63",
+    "route": "/v1/oven/presets/probe-roast-180-to-63/start",
+    "entity_id": "script.anova_oven_roast_180_to_probe_63",
+    "alias": "Roast in Anova Oven at 180 Degrees to 63 Degree Probe",
+    "title": "Probe Roast 180 to 63",
+    "stages": [{"title": "Probe roast", "bulb": "dry", "cavity_c": 180, "probe_c": 63, "fan": 100, "elements": "rear", "vent": "closed"}]
+  }
+]

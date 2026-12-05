@@ -1,0 +1,323 @@
+# Home Assistant package: cook, adjust, timer and door light for an Anova Precision Oven 2.0
+# through anova-oven-bridge. See docs/home-assistant.md.
+#
+# Replace BRIDGE_ADDRESS with the address the bridge listens on, and add
+# anova_oven_bridge_bearer to secrets.yaml (the word Bearer, a space, then the bridge's
+# ANOVA_BRIDGE_COMMAND_TOKEN).
+#
+# Each script takes fields, calls the bridge, waits for the oven's own confirmation and
+# returns a receipt:
+#   script.anova_oven_cook       any style, temperature, timer and steam, and what happens at the end
+#   script.anova_oven_adjust     change the running cook: temperature, steam, fan, heating elements
+#   script.anova_oven_set_timer  set or extend the countdown on the running cook
+#   script.anova_oven_light      door light on or off
+# The bridge fills in whatever is left out and corrects combinations the oven would refuse.
+
+rest_command:
+  anova_oven_cook:
+    url: "http://BRIDGE_ADDRESS:8787/v1/oven/cook/start"
+    method: POST
+    headers: &anova_flexible_headers
+      authorization: !secret anova_oven_bridge_bearer
+      content-type: "application/json"
+      x-anova-wait: "true"
+      x-anova-operation-id: "{{ client_operation_id }}"
+    payload: &anova_flexible_payload "{{ body if body is string else body | to_json }}"
+    timeout: 55
+  anova_oven_adjust:
+    url: "http://BRIDGE_ADDRESS:8787/v1/oven/cook/adjust"
+    method: POST
+    headers: *anova_flexible_headers
+    payload: *anova_flexible_payload
+    timeout: 55
+  anova_oven_set_timer:
+    url: "http://BRIDGE_ADDRESS:8787/v1/oven/timer"
+    method: POST
+    headers: *anova_flexible_headers
+    payload: *anova_flexible_payload
+    timeout: 55
+  anova_oven_light:
+    url: "http://BRIDGE_ADDRESS:8787/v1/oven/lamp"
+    method: POST
+    headers: *anova_flexible_headers
+    payload: *anova_flexible_payload
+    timeout: 55
+
+script:
+  anova_oven_cook:
+    alias: Cook in Anova Oven
+    description: >-
+      Start a cook by style. Leave out whatever is not needed; the bridge fills in the rest.
+      Returns the bridge receipt for this request.
+    mode: single
+    fields:
+      style:
+        description: Heating style.
+        default: bake
+        selector:
+          select:
+            options:
+              - bake
+              - convection
+              - broil
+              - bottom
+              - air-fry
+              - steam
+              - steam-bake
+              - sous-vide
+              - proof
+              - dehydrate
+              - keep-warm
+      temperature:
+        description: Target temperature. Optional for broil, steam, proof, dehydrate and keep-warm.
+        selector:
+          number:
+            min: 77
+            max: 482
+            step: 1
+            mode: box
+      unit:
+        description: Unit of the temperature, F or C.
+        default: F
+        selector:
+          select:
+            options: ["F", "C"]
+      minutes:
+        description: Optional timer in minutes, counted from when the oven reaches temperature.
+        selector:
+          number:
+            min: 1
+            max: 1440
+            step: 1
+            mode: box
+      steam:
+        description: Optional steam, percent.
+        selector:
+          number:
+            min: 0
+            max: 100
+            step: 1
+            mode: box
+      when_done:
+        description: After the timer, switch the oven off, or keep holding the temperature.
+        default: "off"
+        selector:
+          select:
+            options: ["off", "hold"]
+      client_operation_id: &anova_flexible_id_field
+        description: Optional lowercase UUID for this request.
+        selector:
+          text:
+    sequence:
+      - variables:
+          anova_id: &anova_flexible_uuid >-
+            {{ client_operation_id if client_operation_id is defined else
+               '%04x%04x-%04x-4%03x-%04x-%04x%04x%04x' | format(
+                 range(65536) | random, range(65536) | random, range(65536) | random,
+                 range(4096) | random, range(32768, 49152) | random,
+                 range(65536) | random, range(65536) | random, range(65536) | random) }}
+          anova_reply: null
+          anova_operation: start
+          anova_body: >-
+            {%- set ns = namespace(stage={'style': style | default('bake', true) | string}) -%}
+            {%- if temperature is defined and temperature is number -%}
+              {%- set ns.stage = dict(ns.stage, temperature={'value': temperature | float,
+                  'unit': 'C' if unit is defined and unit | string | upper == 'C' else 'F'}) -%}
+            {%- endif -%}
+            {%- if minutes is defined and minutes is number and minutes > 0 -%}
+              {%- set ns.stage = dict(ns.stage, timer={'seconds': (minutes * 60) | round | int}) -%}
+            {%- endif -%}
+            {%- if steam is defined and steam is number -%}
+              {%- set ns.stage = dict(ns.stage, steam=steam | float) -%}
+            {%- endif -%}
+            {{ {'stages': [ns.stage],
+                'when_done': 'hold' if when_done is defined and when_done == 'hold' else 'off'} | to_json }}
+      - action: rest_command.anova_oven_cook
+        data: &anova_flexible_data
+          client_operation_id: "{{ anova_id }}"
+          body: "{{ anova_body }}"
+        response_variable: anova_reply
+        continue_on_error: true
+      - &anova_flexible_receipt
+        variables:
+          receipt: >-
+            {%- set r = anova_reply | default(none) -%}
+            {%- set b = r.get('content') if r is mapping else none -%}
+            {%- set oid = b.get('operation_id') if b is mapping else none -%}
+            {%- set has_id = oid is string and oid | trim != '' -%}
+            {%- set valid = b is mapping and anova_id is string and
+                anova_id is match('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') and
+                b.get('client_operation_id') == anova_id and
+                b.get('reason') is string and b.reason | trim != '' and (oid is none or has_id) and
+                ((r.get('status') == 200 and b.get('state') == 'confirmed' and has_id and
+                  b.get('operation') == anova_operation) or
+                 (r.get('status') == 504 and b.get('state') == 'outcome_unknown' and
+                  b.get('operation') == anova_operation) or
+                 (r.get('status') in [400, 401, 403, 404, 405, 409, 413, 415, 429] and
+                  b.get('state') == 'rejected')) -%}
+            {{ dict(b, operation=anova_operation, operation_id=oid) if valid else
+               dict(operation=anova_operation, client_operation_id=anova_id, operation_id=none,
+               state='outcome_unknown', reason='bridge_receipt_unavailable') }}
+      - &anova_flexible_return
+        stop: Return this request's receipt
+        response_variable: receipt
+  anova_oven_adjust:
+    alias: Adjust Running Anova Oven Cook
+    description: >-
+      Change the running cook without stopping it. Give only what should change.
+      Returns the bridge receipt for this request.
+    mode: single
+    fields:
+      temperature:
+        description: New target temperature.
+        selector:
+          number:
+            min: 77
+            max: 482
+            step: 1
+            mode: box
+      unit:
+        description: Unit of the temperature, F or C.
+        default: F
+        selector:
+          select:
+            options: ["F", "C"]
+      steam:
+        description: New steam level, percent. 0 turns steam off.
+        selector:
+          number:
+            min: 0
+            max: 100
+            step: 1
+            mode: box
+      fan:
+        description: New fan speed, percent. 0 is off, 33 low, 67 medium, 100 high.
+        selector:
+          number:
+            min: 0
+            max: 100
+            step: 1
+            mode: box
+      elements:
+        description: Heating elements to use.
+        selector:
+          select:
+            options:
+              - top+bottom
+              - rear
+              - top
+              - bottom
+              - top+rear
+              - bottom+rear
+      when_done:
+        description: >-
+          Change how the cook ends: off switches the oven off, hold keeps the temperature.
+          Leave out to keep the ending as it is.
+        selector:
+          select:
+            options: ["off", "hold"]
+      client_operation_id: *anova_flexible_id_field
+    sequence:
+      - variables:
+          anova_id: *anova_flexible_uuid
+          anova_reply: null
+          anova_operation: adjust
+          anova_body: >-
+            {%- set ns = namespace(body={}) -%}
+            {%- if temperature is defined and temperature is number -%}
+              {%- set ns.body = dict(ns.body, temperature={'value': temperature | float,
+                  'unit': 'C' if unit is defined and unit | string | upper == 'C' else 'F'}) -%}
+            {%- endif -%}
+            {%- if steam is defined and steam is number -%}
+              {%- set ns.body = dict(ns.body, steam=steam | float) -%}
+            {%- endif -%}
+            {%- if fan is defined and fan is number -%}
+              {%- set ns.body = dict(ns.body, fan=fan | round | int) -%}
+            {%- endif -%}
+            {%- if elements is defined and elements is string and elements | trim != '' -%}
+              {%- set ns.body = dict(ns.body, elements=elements | trim) -%}
+            {%- endif -%}
+            {%- if when_done is defined and when_done is not none
+                  and when_done | string | lower in ['off', 'false', 'hold'] -%}
+              {%- set ns.body = dict(ns.body,
+                  when_done='hold' if when_done | string | lower == 'hold' else 'off') -%}
+            {%- endif -%}
+            {{ ns.body | to_json }}
+      - action: rest_command.anova_oven_adjust
+        data: *anova_flexible_data
+        response_variable: anova_reply
+        continue_on_error: true
+      - *anova_flexible_receipt
+      - *anova_flexible_return
+  anova_oven_set_timer:
+    alias: Set Anova Oven Timer
+    description: >-
+      The running cook's current step ends this many minutes from now, or this many minutes
+      after preheat if the oven is still heating. Works on a cook started without a timer and
+      after a timer has finished. Returns the bridge receipt for this request.
+    mode: single
+    fields:
+      minutes:
+        description: Length of the countdown in minutes.
+        required: true
+        selector:
+          number:
+            min: 1
+            max: 1440
+            step: 1
+            mode: box
+      when_done:
+        description: >-
+          Change how the cook ends: off switches the oven off, hold keeps the temperature.
+          Leave out to keep the ending as it is.
+        selector:
+          select:
+            options: ["off", "hold"]
+      client_operation_id: *anova_flexible_id_field
+    sequence:
+      - variables:
+          anova_id: *anova_flexible_uuid
+          anova_reply: null
+          anova_operation: set-timer
+          anova_body: >-
+            {%- set ns = namespace(body={'seconds':
+                ((minutes if minutes is defined and minutes is number else 0) * 60) | round | int}) -%}
+            {%- if when_done is defined and when_done is not none
+                  and when_done | string | lower in ['off', 'false', 'hold'] -%}
+              {%- set ns.body = dict(ns.body,
+                  when_done='hold' if when_done | string | lower == 'hold' else 'off') -%}
+            {%- endif -%}
+            {{ ns.body | to_json }}
+      - action: rest_command.anova_oven_set_timer
+        data: *anova_flexible_data
+        response_variable: anova_reply
+        continue_on_error: true
+      - *anova_flexible_receipt
+      - *anova_flexible_return
+  anova_oven_light:
+    alias: Switch Anova Oven Door Light
+    description: >-
+      Door light on or off. Dependable while a cook is running; an idle oven may act late or
+      not at all. Returns the bridge receipt for this request.
+    mode: single
+    fields:
+      "on":
+        description: True for on, false for off.
+        required: true
+        default: true
+        selector:
+          boolean:
+      client_operation_id: *anova_flexible_id_field
+    sequence:
+      - variables:
+          anova_id: *anova_flexible_uuid
+          anova_reply: null
+          anova_operation: lamp
+          anova_body: >-
+            {{ {'on': (on if on is defined else true) in [true, 'on', 'true', 'True', 1]} | to_json }}
+      - action: rest_command.anova_oven_light
+        data: *anova_flexible_data
+        response_variable: anova_reply
+        continue_on_error: true
+      - *anova_flexible_receipt
+      - *anova_flexible_return

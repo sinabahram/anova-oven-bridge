@@ -1,0 +1,18 @@
+{
+  "name": "anova-oven-bridge",
+  "version": "0.1.0",
+  "description": "Control an Anova Precision Oven 2.0 from a terminal, a script, Home Assistant or an AI assistant, with every command confirmed by the oven itself.",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "anova-oven-bridge": "bin/anova-oven-bridge",
+    "anova-oven-control": "bin/anova-oven-control"
+  },
+  "scripts": {
+    "start": "node bin/anova-oven-bridge",
+    "test": "python3 -m pytest tests -q"
+  }
+}

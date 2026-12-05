@@ -1,0 +1,71 @@
+# Home Assistant package: stop an Anova Precision Oven 2.0 through anova-oven-bridge.
+# See docs/home-assistant.md.
+#
+# Replace BRIDGE_ADDRESS with the address the bridge listens on, and add
+# anova_oven_bridge_bearer to secrets.yaml (the word Bearer, a space, then the bridge's
+# ANOVA_BRIDGE_COMMAND_TOKEN).
+
+rest_command:
+  anova_oven_stop:
+    url: "http://BRIDGE_ADDRESS:8787/v1/oven/stop"
+    method: POST
+    headers:
+      authorization: !secret anova_oven_bridge_bearer
+      content-type: "application/json"
+      x-anova-operation-id: &anova_stop_uuid >-
+        {{ client_operation_id if client_operation_id is defined else
+           '%04x%04x-%04x-4%03x-%04x-%04x%04x%04x' | format(
+             range(65536) | random, range(65536) | random, range(65536) | random,
+             range(4096) | random, range(32768, 49152) | random,
+             range(65536) | random, range(65536) | random, range(65536) | random) }}
+    payload: "{}"
+    timeout: 55
+
+script:
+  anova_oven_stop:
+    alias: Stop Anova Oven
+    description: Stop the oven and wait for its confirmation.
+    mode: single
+    fields:
+      client_operation_id:
+        description: Optional lowercase UUID for this request.
+        selector:
+          text:
+    sequence:
+      - variables:
+          anova_id: *anova_stop_uuid
+          anova_reply: null
+          anova_operation: stop
+      - action: rest_command.anova_oven_stop
+        data:
+          client_operation_id: "{{ anova_id }}"
+        response_variable: anova_reply
+        continue_on_error: true
+      - variables:
+          receipt: >-
+            {%- set r = anova_reply | default(none) -%}
+            {%- set b = r.get('content') if r is mapping else none -%}
+            {%- set oid = b.get('operation_id') if b is mapping else none -%}
+            {%- set has_id = oid is string and oid | trim != '' -%}
+            {%- set valid = b is mapping and anova_id is string and
+                anova_id is match('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') and
+                b.get('client_operation_id') == anova_id and b.get('operation') == anova_operation and
+                b.get('reason') is string and b.reason | trim != '' and (oid is none or has_id) and
+                ((r.get('status') == 200 and b.get('state') == 'confirmed' and has_id) or
+                 (r.get('status') == 504 and b.get('state') == 'outcome_unknown') or
+                 (r.get('status') in [400, 401, 403, 404, 405, 409, 413, 415, 429] and b.get('state') == 'rejected')) -%}
+            {{ dict(b, operation_id=oid) if valid else dict(operation=anova_operation,
+               client_operation_id=anova_id, operation_id=none, state='outcome_unknown',
+               reason='bridge_receipt_unavailable') }}
+      - if:
+          - condition: template
+            value_template: "{{ receipt.state != 'confirmed' }}"
+        then:
+          - action: persistent_notification.create
+            continue_on_error: true
+            data:
+              title: Anova Oven STOP result
+              message: >-
+                STOP request {{ anova_id }} returned {{ receipt.state }} ({{ receipt.reason }}).
+      - stop: Return this request's receipt
+        response_variable: receipt

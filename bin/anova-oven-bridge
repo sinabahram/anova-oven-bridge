@@ -1,0 +1,44 @@
+#!/usr/bin/env node
+'use strict';
+
+// Starts the bridge. Settings come from the environment. Anything not already
+// set there is read from the env file, so one file serves the service, a
+// terminal and the command line tool.
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const CONFIG_DIR = path.join(os.homedir(), '.config', 'anova-oven-bridge');
+const ENV_FILE = process.env.ANOVA_OVEN_ENV_FILE || path.join(CONFIG_DIR, 'anova.env');
+
+function loadEnvFile(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return;
+  }
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const separator = trimmed.indexOf('=');
+    if (separator < 1) continue;
+    const key = trimmed.slice(0, separator).trim();
+    let value = trimmed.slice(separator + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (process.env[key] === undefined) process.env[key] = value;
+  }
+}
+
+loadEnvFile(ENV_FILE);
+if (!process.env.ANOVA_APP_REFRESH_TOKEN_FILE) {
+  process.env.ANOVA_APP_REFRESH_TOKEN_FILE = path.join(CONFIG_DIR, 'auth', 'refresh-token.json');
+}
+
+const { main } = require('../lib/main.js');
+const code = main(process.argv.slice(2));
+if (code !== null) process.exit(code);
