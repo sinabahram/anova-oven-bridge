@@ -654,7 +654,8 @@ process.stdout.write = () => true;
     ANOVA_BRIDGE_HTTP_BIND: '192.0.2.142', ANOVA_BRIDGE_HA_SOURCE: '192.0.2.6',
     ANOVA_BRIDGE_COMMAND_TOKEN: 'selftest-secret',
   }, {uuid: () => `uuid-${++uuid}`, commandTimeoutMs: 2000});
-  bridge.writeStatusFile = () => {};
+  let statusWrites = 0;
+  bridge.writeStatusFile = () => { statusWrites += 1; };
   bridge.schedulePublish = () => {};
   bridge.cookerId = 'oven-selftest';
   bridge.latest = {
@@ -682,7 +683,9 @@ process.stdout.write = () => true;
     req.destroy = () => {};
     const res = {
       writeHead(status) { this.status = status; },
-      end(payload) { resolve({status: this.status, body: JSON.parse(payload)}); },
+      end(payload) {
+        resolve({status: this.status, body: JSON.parse(payload), status_writes: statusWrites});
+      },
     };
     bridge.handleCommandHttp(req, res);
     const body = JSON.stringify({stages: [{style: 'bake', temperature: {value: 350, unit: 'F'}}]});
@@ -716,3 +719,5 @@ def test_typed_route_replies_at_once_unless_the_caller_asks_it_to_wait() -> None
     assert waited["body"]["state"] == "confirmed"
     assert waited["body"]["reason"] == "fresh_exact_cook_graph"
     assert waited["elapsed_ms"] >= 40
+    # Whoever waited can read the status document at once: it is written before the reply.
+    assert waited["status_writes"] >= 1
